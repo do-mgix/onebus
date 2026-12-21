@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -55,7 +56,11 @@ func main() {
 	}
 
 	if *checkLoc {
-		fmt.Printf("%s (%.6f, %.6f) [fonte=%s]\n", pt.DisplayLabel(), pt.Lat, pt.Lon, pt.Source)
+		if !pt.IsDefined() {
+			fmt.Println("Local não definido [fonte=unset]")
+			return
+		}
+		fmt.Printf("%s (%.6f, %.6f) [fonte=%s]\n", pt.DisplayWithFreshness(time.Now()), pt.Lat, pt.Lon, pt.Source)
 		return
 	}
 

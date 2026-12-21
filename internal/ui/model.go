@@ -14,7 +14,7 @@ import (
 	"github.com/onebus/onebus/internal/providers"
 )
 
-// Screen representa os 3 estados principais da aplicação (com 2b para Agendar).
+// Screen representa os estados principais da aplicação (com 2b para Agendar).
 type Screen int
 
 const (
@@ -24,20 +24,13 @@ const (
 	ScreenFocused
 )
 
-type orderStep int
+type editTarget int
 
 const (
-	orderInputDest orderStep = iota
-	orderSelectRoute
-)
-
-type scheduleStep int
-
-const (
-	schedInputOrigin scheduleStep = iota
-	schedInputDest
-	schedInputWhen
-	schedSelectRoute
+	editNone editTarget = iota
+	editLocal
+	editDest
+	editWhen
 )
 
 type tickMsg time.Time
@@ -62,9 +55,13 @@ type Model struct {
 	// Tela 1: Menu Principal
 	menuCursor int
 
-	// Tela 2: Pedir ônibus (tempo real)
-	orderStep   orderStep
+	// Estado compartilhado de edição inline (Telas 2 e 2b)
+	edit        editTarget
+	localInput  textinput.Model
 	destInput   textinput.Model
+	schedWhenIn textinput.Model
+
+	// Origem/destino/rotas ativos
 	suggestions []providers.Place
 	originPlace providers.Place
 	destPlace   providers.Place
@@ -72,12 +69,7 @@ type Model struct {
 	routeCursor int
 
 	// Tela 2b: Agendar ônibus (futuro)
-	schedStep       scheduleStep
-	schedOriginIn   textinput.Model
-	schedDestIn     textinput.Model
-	schedWhenIn     textinput.Model
-	schedWhen       time.Time
-	schedOriginText string
+	schedWhen time.Time
 
 	// Tela 3: Focused View
 	previousScreen Screen
@@ -91,33 +83,47 @@ type Model struct {
 
 // NewModel cria o estado inicial da interface.
 func NewModel(p providers.TransitProvider, locRes *location.Resolver, initial location.Point) Model {
+	localIn := newCompactInput("ex.: Savassi (vazio = recarregar GPS)")
 	destIn := newCompactInput("ex.: Savassi, Eldorado, Confins...")
-	sOrigIn := newCompactInput("Enter para usar local atual")
-	sDestIn := newCompactInput("ex.: Shopping Contagem, UFMG...")
 	sWhenIn := newCompactInput("ex.: 14:30 ou 21/12 14:30")
 
 	now := time.Now()
 	defaultWhen := roundUpHour(now.Add(1 * time.Hour))
 
+	var origin providers.Place
+	if initial.IsDefined() {
+		origin = pointToPlace(initial)
+	}
+
 	return Model{
-		provider:      p,
-		locRes:        locRes,
-		current:       initial,
-		screen:        ScreenMenu,
-		width:         52,
-		height:        24,
-		now:           now,
-		destInput:     destIn,
-		schedOriginIn: sOrigIn,
-		schedDestIn:   sDestIn,
-		schedWhenIn:   sWhenIn,
-		schedWhen:     defaultWhen,
-		originPlace: providers.Place{
-			ID:   "current",
-			Name: initial.DisplayLabel(),
-			Lat:  initial.Lat,
-			Lon:  initial.Lon,
-		},
+		provider:    p,
+		locRes:      locRes,
+		current:     initial,
+		screen:      ScreenMenu,
+		width:       52,
+		height:      24,
+		now:         now,
+		localInput:  localIn,
+		destInput:   destIn,
+		schedWhenIn: sWhenIn,
+		schedWhen:   defaultWhen,
+		originPlace: origin,
+	}
+}
+
+func pointToPlace(p location.Point) providers.Place {
+	if !p.IsDefined() {
+		return providers.Place{}
+	}
+	id := "current"
+	if p.Source == location.SourceManual || p.Source == location.SourceLastOrigin {
+		id = "manual"
+	}
+	return providers.Place{
+		ID:   id,
+		Name: p.DisplayLabel(),
+		Lat:  p.Lat,
+		Lon:  p.Lon,
 	}
 }
 
@@ -151,9 +157,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if inputW > 56 {
 			inputW = 56
 		}
+		m.localInput.Width = inputW
 		m.destInput.Width = inputW
-		m.schedOriginIn.Width = inputW
-		m.schedDestIn.Width = inputW
 		m.schedWhenIn.Width = inputW
 		return m, nil
 
@@ -187,9 +192,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case ScreenMenu:
 			return m.updateMenu(msg)
 		case ScreenOrder:
-			return m.updateOrder(msg)
+			return m.updateRouteScreen(msg, false)
 		case ScreenSchedule:
-			return m.updateSchedule(msg)
+			return m.updateRouteScreen(msg, true)
 		case ScreenFocused:
 			return m.updateFocused(msg)
 		}
@@ -202,9 +207,7 @@ func (m Model) updateMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "esc":
 		return m, tea.Quit
-	case "j", "down":
-		m.menuCursor = (m.menuCursor + 1) % 2
-	case "k", "up":
+	case "j", "down", "k", "up":
 		m.menuCursor = (m.menuCursor + 1) % 2
 	case "1":
 		return m.openOrder()
@@ -222,203 +225,105 @@ func (m Model) updateMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) openOrder() (tea.Model, tea.Cmd) {
 	m.refreshCurrentLocation()
 	m.screen = ScreenOrder
-	m.orderStep = orderInputDest
 	m.routes = nil
 	m.routeCursor = 0
 	m.destPlace = providers.Place{}
-	m.destInput.SetValue("")
-	m.destInput.Focus()
-	m.updateSuggestions("")
-	return m, textinput.Blink
+	m.blurAllInputs()
+	if !m.current.IsDefined() {
+		return m.startEditLocal()
+	}
+	return m.startEditDest()
 }
 
 func (m Model) openSchedule() (tea.Model, tea.Cmd) {
 	m.refreshCurrentLocation()
 	m.screen = ScreenSchedule
-	m.schedStep = schedInputOrigin
 	m.routes = nil
 	m.routeCursor = 0
 	m.destPlace = providers.Place{}
-	m.schedOriginIn.SetValue("")
-	m.schedDestIn.SetValue("")
 	m.schedWhenIn.SetValue(m.schedWhen.Format("02/01 15:04"))
-	m.schedOriginIn.Focus()
-	m.schedDestIn.Blur()
+	m.blurAllInputs()
+	if !m.current.IsDefined() {
+		return m.startEditLocal()
+	}
+	return m.startEditDest()
+}
+
+func (m *Model) blurAllInputs() {
+	m.localInput.Blur()
+	m.destInput.Blur()
 	m.schedWhenIn.Blur()
+}
+
+func (m Model) startEditLocal() (tea.Model, tea.Cmd) {
+	m.blurAllInputs()
+	m.edit = editLocal
+	m.localInput.SetValue("")
+	if m.current.IsDefined() {
+		m.localInput.Placeholder = fmt.Sprintf("atual: %s (vazio = recarregar GPS)", m.current.DisplayLabel())
+	} else {
+		m.localInput.Placeholder = "digite o local ou vazio para ler GPS"
+	}
+	m.localInput.Focus()
 	m.updateSuggestions("")
 	return m, textinput.Blink
 }
 
-func (m Model) updateOrder(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.orderStep == orderInputDest {
-		switch msg.String() {
-		case "esc":
-			m.screen = ScreenMenu
-			m.destInput.Blur()
-			return m, nil
-		case "enter":
-			query := strings.TrimSpace(m.destInput.Value())
-			if query == "" {
-				m.errMsg = "Digite um destino antes de confirmar."
-				return m, nil
-			}
-			dest, err := m.provider.ResolvePlace(context.Background(), query, m.current)
-			if err != nil {
-				m.errMsg = err.Error()
-				return m, nil
-			}
-			m.destPlace = dest
-			routes, err := m.provider.FindRoutes(context.Background(), providers.RouteQuery{
-				Origin:      m.originPlace,
-				Destination: m.destPlace,
-				DepartureAt: time.Now(),
-				Scheduled:   false,
-				MaxOptions:  5,
-			})
-			if err != nil {
-				m.errMsg = err.Error()
-				return m, nil
-			}
-			m.routes = routes
-			m.routeCursor = 0
-			m.orderStep = orderSelectRoute
-			m.destInput.Blur()
-			return m, nil
-		}
-
-		var cmd tea.Cmd
-		m.destInput, cmd = m.destInput.Update(msg)
-		m.updateSuggestions(m.destInput.Value())
-		return m, cmd
+func (m Model) startEditDest() (tea.Model, tea.Cmd) {
+	m.blurAllInputs()
+	m.edit = editDest
+	m.destInput.SetValue("")
+	if m.destPlace.Name != "" {
+		m.destInput.Placeholder = fmt.Sprintf("atual: %s", m.destPlace.Name)
+	} else {
+		m.destInput.Placeholder = "ex.: Savassi, Eldorado, Confins..."
 	}
-
-	// orderSelectRoute
-	return m.handleRouteSelection(msg, func() (tea.Model, tea.Cmd) {
-		m.orderStep = orderInputDest
-		m.destInput.Focus()
-		return m, textinput.Blink
-	}, "PEDINDO ÔNIBUS")
+	m.destInput.Focus()
+	m.updateSuggestions("")
+	return m, textinput.Blink
 }
 
-func (m Model) updateSchedule(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch m.schedStep {
-	case schedInputOrigin:
-		switch msg.String() {
-		case "esc":
-			m.screen = ScreenMenu
-			m.schedOriginIn.Blur()
-			return m, nil
-		case "enter":
-			raw := strings.TrimSpace(m.schedOriginIn.Value())
-			if raw == "" {
-				m.originPlace = providers.Place{
-					ID:   "current",
-					Name: m.current.DisplayLabel(),
-					Lat:  m.current.Lat,
-					Lon:  m.current.Lon,
-				}
-				m.schedOriginText = m.current.DisplayLabel()
-			} else {
-				orig, err := m.provider.ResolvePlace(context.Background(), raw, m.current)
-				if err != nil {
-					m.errMsg = err.Error()
-					return m, nil
-				}
-				m.originPlace = orig
-				m.schedOriginText = orig.Name
-			}
-			m.schedStep = schedInputDest
-			m.schedOriginIn.Blur()
-			m.schedDestIn.Focus()
-			m.updateSuggestions(m.schedDestIn.Value())
-			return m, textinput.Blink
-		}
-		var cmd tea.Cmd
-		m.schedOriginIn, cmd = m.schedOriginIn.Update(msg)
-		m.updateSuggestions(m.schedOriginIn.Value())
-		return m, cmd
-
-	case schedInputDest:
-		switch msg.String() {
-		case "esc":
-			m.schedStep = schedInputOrigin
-			m.schedDestIn.Blur()
-			m.schedOriginIn.Focus()
-			return m, textinput.Blink
-		case "enter":
-			raw := strings.TrimSpace(m.schedDestIn.Value())
-			if raw == "" {
-				m.errMsg = "Digite um destino."
-				return m, nil
-			}
-			dest, err := m.provider.ResolvePlace(context.Background(), raw, m.current)
-			if err != nil {
-				m.errMsg = err.Error()
-				return m, nil
-			}
-			m.destPlace = dest
-			m.schedStep = schedInputWhen
-			m.schedDestIn.Blur()
-			m.schedWhenIn.Focus()
-			return m, textinput.Blink
-		}
-		var cmd tea.Cmd
-		m.schedDestIn, cmd = m.schedDestIn.Update(msg)
-		m.updateSuggestions(m.schedDestIn.Value())
-		return m, cmd
-
-	case schedInputWhen:
-		switch msg.String() {
-		case "esc":
-			m.schedStep = schedInputDest
-			m.schedWhenIn.Blur()
-			m.schedDestIn.Focus()
-			return m, textinput.Blink
-		case "enter":
-			parsed, err := parseScheduleTime(m.schedWhenIn.Value(), time.Now())
-			if err != nil {
-				m.errMsg = err.Error()
-				return m, nil
-			}
-			m.schedWhen = parsed
-			routes, err := m.provider.FindRoutes(context.Background(), providers.RouteQuery{
-				Origin:      m.originPlace,
-				Destination: m.destPlace,
-				DepartureAt: parsed,
-				Scheduled:   true,
-				MaxOptions:  5,
-			})
-			if err != nil {
-				m.errMsg = err.Error()
-				return m, nil
-			}
-			m.routes = routes
-			m.routeCursor = 0
-			m.schedStep = schedSelectRoute
-			m.schedWhenIn.Blur()
-			return m, nil
-		}
-		var cmd tea.Cmd
-		m.schedWhenIn, cmd = m.schedWhenIn.Update(msg)
-		return m, cmd
-
-	case schedSelectRoute:
-		return m.handleRouteSelection(msg, func() (tea.Model, tea.Cmd) {
-			m.schedStep = schedInputWhen
-			m.schedWhenIn.Focus()
-			return m, textinput.Blink
-		}, "ROTA SELECIONADA")
-	}
-
-	return m, nil
+func (m Model) startEditWhen() (tea.Model, tea.Cmd) {
+	m.blurAllInputs()
+	m.edit = editWhen
+	m.schedWhenIn.SetValue(m.schedWhen.Format("02/01 15:04"))
+	m.schedWhenIn.Focus()
+	return m, textinput.Blink
 }
 
-func (m Model) handleRouteSelection(msg tea.KeyMsg, onBack func() (tea.Model, tea.Cmd), transition string) (tea.Model, tea.Cmd) {
+func (m Model) updateRouteScreen(msg tea.KeyMsg, scheduled bool) (tea.Model, tea.Cmd) {
+	transition := "PEDINDO ÔNIBUS"
+	if scheduled {
+		transition = "ROTA SELECIONADA"
+	}
+
+	switch m.edit {
+	case editLocal:
+		return m.handleEditLocal(msg, scheduled)
+	case editDest:
+		return m.handleEditDest(msg, scheduled)
+	case editWhen:
+		return m.handleEditWhen(msg, scheduled)
+	}
+
+	// Modo normal: navegação nas rotas e atalhos L / D / g / h
 	switch msg.String() {
 	case "q":
 		return m, tea.Quit
-	case "esc", "b", "e":
-		return onBack()
+	case "esc":
+		m.screen = ScreenMenu
+		return m, nil
+	case "l", "L":
+		return m.startEditLocal()
+	case "d", "D", "e":
+		return m.startEditDest()
+	case "h", "H", "t":
+		if scheduled {
+			return m.startEditWhen()
+		}
+	case "g", "G", "r":
+		m.reloadGPSFromDisk(scheduled)
+		return m, nil
 	case "j", "down":
 		if len(m.routes) > 0 {
 			m.routeCursor = (m.routeCursor + 1) % len(m.routes)
@@ -428,16 +333,202 @@ func (m Model) handleRouteSelection(msg tea.KeyMsg, onBack func() (tea.Model, te
 			m.routeCursor = (m.routeCursor - 1 + len(m.routes)) % len(m.routes)
 		}
 	case "enter":
+		if !m.validateReadyForFocus() {
+			return m, nil
+		}
 		if len(m.routes) > 0 {
 			return m.openFocused(m.routes[m.routeCursor], transition)
 		}
+		m.errMsg = "Nenhuma rota disponível para confirmar."
 	default:
 		if idx, err := strconv.Atoi(msg.String()); err == nil && idx >= 1 && idx <= len(m.routes) {
+			if !m.validateReadyForFocus() {
+				return m, nil
+			}
 			m.routeCursor = idx - 1
 			return m.openFocused(m.routes[m.routeCursor], transition)
 		}
 	}
 	return m, nil
+}
+
+func (m Model) handleEditLocal(msg tea.KeyMsg, scheduled bool) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.edit = editNone
+		m.localInput.Blur()
+		return m, nil
+	case "enter":
+		raw := strings.TrimSpace(m.localInput.Value())
+		if raw == "" {
+			// Enter com campo vazio recarrega o GPS do arquivo do Termux.
+			if m.locRes == nil {
+				m.errMsg = "Arquivo GPS não disponível."
+				return m, nil
+			}
+			pt, err := m.locRes.ReadGPSFile()
+			if err != nil {
+				m.errMsg = "GPS não encontrado em location.json."
+				return m, nil
+			}
+			m.current = pt
+			m.originPlace = pointToPlace(pt)
+		} else {
+			orig, err := m.provider.ResolvePlace(context.Background(), raw, m.referencePoint())
+			if err != nil {
+				m.errMsg = err.Error()
+				return m, nil
+			}
+			now := m.now
+			if now.IsZero() {
+				now = time.Now()
+			}
+			m.current = location.Point{
+				Lat:       orig.Lat,
+				Lon:       orig.Lon,
+				Label:     orig.Name,
+				Source:    location.SourceManual,
+				UpdatedAt: now,
+			}
+			m.originPlace = orig
+			if m.locRes != nil {
+				_ = m.locRes.SaveManual(m.current)
+			}
+		}
+
+		m.edit = editNone
+		m.localInput.Blur()
+		if m.destPlace.Name != "" {
+			m.recalculateRoutes(scheduled)
+		}
+		return m, nil
+	}
+
+	var cmd tea.Cmd
+	m.localInput, cmd = m.localInput.Update(msg)
+	m.updateSuggestions(m.localInput.Value())
+	return m, cmd
+}
+
+func (m Model) handleEditDest(msg tea.KeyMsg, scheduled bool) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.edit = editNone
+		m.destInput.Blur()
+		return m, nil
+	case "enter":
+		raw := strings.TrimSpace(m.destInput.Value())
+		if raw == "" {
+			m.errMsg = "Digite um destino antes de confirmar."
+			return m, nil
+		}
+		dest, err := m.provider.ResolvePlace(context.Background(), raw, m.referencePoint())
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		m.destPlace = dest
+		m.edit = editNone
+		m.destInput.Blur()
+		if m.current.IsDefined() && m.originPlace.Name != "" {
+			m.recalculateRoutes(scheduled)
+		} else {
+			m.errMsg = "Defina o local atual (L) para buscar rotas."
+		}
+		return m, nil
+	}
+
+	var cmd tea.Cmd
+	m.destInput, cmd = m.destInput.Update(msg)
+	m.updateSuggestions(m.destInput.Value())
+	return m, cmd
+}
+
+func (m Model) handleEditWhen(msg tea.KeyMsg, scheduled bool) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.edit = editNone
+		m.schedWhenIn.Blur()
+		return m, nil
+	case "enter":
+		parsed, err := parseScheduleTime(m.schedWhenIn.Value(), time.Now())
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		m.schedWhen = parsed
+		m.edit = editNone
+		m.schedWhenIn.Blur()
+		if m.current.IsDefined() && m.originPlace.Name != "" && m.destPlace.Name != "" {
+			m.recalculateRoutes(scheduled)
+		}
+		return m, nil
+	}
+
+	var cmd tea.Cmd
+	m.schedWhenIn, cmd = m.schedWhenIn.Update(msg)
+	return m, cmd
+}
+
+func (m *Model) reloadGPSFromDisk(scheduled bool) {
+	if m.locRes == nil {
+		m.errMsg = "Arquivo GPS não configurado."
+		return
+	}
+	pt, err := m.locRes.ReadGPSFile()
+	if err != nil {
+		m.errMsg = "GPS não encontrado em location.json."
+		return
+	}
+	m.current = pt
+	m.originPlace = pointToPlace(pt)
+	if m.destPlace.Name != "" {
+		m.recalculateRoutes(scheduled)
+	}
+}
+
+func (m *Model) recalculateRoutes(scheduled bool) {
+	if !m.current.IsDefined() || m.originPlace.Name == "" || m.destPlace.Name == "" {
+		m.routes = nil
+		return
+	}
+	departAt := time.Now()
+	if scheduled {
+		departAt = m.schedWhen
+	}
+	routes, err := m.provider.FindRoutes(context.Background(), providers.RouteQuery{
+		Origin:      m.originPlace,
+		Destination: m.destPlace,
+		DepartureAt: departAt,
+		Scheduled:   scheduled,
+		MaxOptions:  5,
+	})
+	if err != nil {
+		m.errMsg = err.Error()
+		m.routes = nil
+		return
+	}
+	m.routes = routes
+	m.routeCursor = 0
+}
+
+func (m *Model) validateReadyForFocus() bool {
+	if !m.current.IsDefined() || m.originPlace.Name == "" {
+		m.errMsg = "Local atual inválido ou não definido. Pressione L."
+		return false
+	}
+	if m.destPlace.Name == "" || m.destPlace.ID == "" {
+		m.errMsg = "Destino inválido ou não definido. Pressione D."
+		return false
+	}
+	return true
+}
+
+func (m Model) referencePoint() location.Point {
+	if m.current.IsDefined() {
+		return m.current
+	}
+	return location.DefaultPoint
 }
 
 func (m Model) openFocused(opt providers.RouteOption, transition string) (tea.Model, tea.Cmd) {
@@ -495,16 +586,11 @@ func (m *Model) refreshCurrentLocation() {
 		return
 	}
 	m.current = p
-	m.originPlace = providers.Place{
-		ID:   "current",
-		Name: p.DisplayLabel(),
-		Lat:  p.Lat,
-		Lon:  p.Lon,
-	}
+	m.originPlace = pointToPlace(p)
 }
 
 func (m *Model) updateSuggestions(query string) {
-	sug, err := m.provider.SuggestPlaces(context.Background(), query, m.current, 4)
+	sug, err := m.provider.SuggestPlaces(context.Background(), query, m.referencePoint(), 4)
 	if err != nil {
 		m.suggestions = nil
 		return

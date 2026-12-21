@@ -12,6 +12,36 @@ import (
 	"time"
 )
 
+const (
+	// SourceFlag indica origem vinda de flags CLI (--lat / --lon).
+	SourceFlag = "flag"
+	// SourceEnv indica origem vinda de variáveis de ambiente (ONEBUS_LAT / ONEBUS_LON).
+	SourceEnv = "env"
+	// SourceTermux indica origem vinda do arquivo JSON do Termux (location.json).
+	SourceTermux = "termux"
+	// SourceManual indica origem definida manualmente pelo usuário na sessão (tecla L).
+	SourceManual = "manual"
+	// SourceLastOrigin indica origem recuperada de last_origin.json.
+	SourceLastOrigin = "last_origin"
+	// SourceUnset indica que nenhuma localização foi definida.
+	SourceUnset = "unset"
+
+	// RecentThreshold define até quando o GPS é considerado recente.
+	RecentThreshold = 15 * time.Minute
+	// OldThreshold define a partir de quando o GPS é considerado muito antigo.
+	OldThreshold = 24 * time.Hour
+)
+
+// Freshness representa o estado de validade do timestamp updated_at.
+type Freshness int
+
+const (
+	FreshnessUnknown Freshness = iota // ausente ou inválido
+	FreshnessRecent                   // <= 15 min
+	FreshnessStale                    // > 15 min e <= 24 h
+	FreshnessOld                      // > 24 h
+)
+
 // Point representa uma coordenada geográfica com rótulo e origem de leitura.
 type Point struct {
 	Lat       float64   `json:"lat"`
@@ -21,20 +51,86 @@ type Point struct {
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
+// IsDefined informa se o ponto possui uma localização ativa válida.
+func (p Point) IsDefined() bool {
+	return p.Source != "" && p.Source != SourceUnset
+}
+
 // DisplayLabel retorna um nome curto adequado para terminais estreitos.
 func (p Point) DisplayLabel() string {
+	if !p.IsDefined() {
+		return "Local não definido"
+	}
 	if strings.TrimSpace(p.Label) != "" {
 		return strings.TrimSpace(p.Label)
+	}
+	if p.Source == SourceTermux {
+		return "GPS Termux"
 	}
 	return fmt.Sprintf("%.4f, %.4f", p.Lat, p.Lon)
 }
 
-// DefaultPoint é usado apenas quando nenhuma fonte externa ou cache local existe.
+// FreshnessAt avalia a validade do timestamp updated_at em relação a now.
+func (p Point) FreshnessAt(now time.Time) Freshness {
+	if p.UpdatedAt.IsZero() {
+		return FreshnessUnknown
+	}
+	age := now.Sub(p.UpdatedAt)
+	if age <= RecentThreshold {
+		return FreshnessRecent
+	}
+	if age > OldThreshold {
+		return FreshnessOld
+	}
+	return FreshnessStale
+}
+
+// DisplayWithFreshness retorna o rótulo com indicador discreto de validade do GPS.
+func (p Point) DisplayWithFreshness(now time.Time) string {
+	if !p.IsDefined() {
+		return "Local não definido"
+	}
+	base := p.DisplayLabel()
+	if p.Source != SourceTermux {
+		return base
+	}
+	switch p.FreshnessAt(now) {
+	case FreshnessUnknown:
+		return base + " [?]"
+	case FreshnessStale:
+		return fmt.Sprintf("%s (há %s)", base, formatAge(now.Sub(p.UpdatedAt)))
+	case FreshnessOld:
+		return base + " (GPS antigo)"
+	default:
+		return base
+	}
+}
+
+func formatAge(d time.Duration) string {
+	if d < time.Minute {
+		return "<1m"
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	hours := int(d.Hours())
+	if hours < 24 {
+		return fmt.Sprintf("%dh", hours)
+	}
+	return fmt.Sprintf("%dd", hours/24)
+}
+
+// DefaultPoint é mantido como referência de centro de BH para provedores e testes.
 var DefaultPoint = Point{
 	Lat:    -19.9191,
 	Lon:    -43.9386,
 	Label:  "Praça Sete, BH",
-	Source: "fallback",
+	Source: SourceManual,
+}
+
+// UnsetPoint representa o estado inicial sem localização definida.
+var UnsetPoint = Point{
+	Source: SourceUnset,
 }
 
 // Config controla as fontes aceitas pelo Resolver.
@@ -49,9 +145,9 @@ type Config struct {
 // Resolver resolve a localização atual respeitando a prioridade:
 // 1. Flags CLI (--lat / --lon)
 // 2. Variáveis de ambiente (ONEBUS_LAT / ONEBUS_LON)
-// 3. Arquivo local de coordenadas (--location-file ou ONEBUS_LOCATION_FILE ou padrão)
-// 4. Último local salvo (last_location.json)
-// 5. Fallback padrão (Praça Sete, BH)
+// 3. Arquivo JSON do Termux (--location-file ou ONEBUS_LOCATION_FILE ou ~/.config/onebus/location.json)
+// 4. Último local manual salvo (~/.config/onebus/last_origin.json)
+// 5. Estado "Local não definido" (source = unset)
 type Resolver struct {
 	cfg Config
 }
@@ -59,7 +155,7 @@ type Resolver struct {
 // NewResolver cria um Resolver com caminhos padrão em ~/.config/onebus/.
 func NewResolver(cfg Config) *Resolver {
 	if cfg.StateFile == "" {
-		cfg.StateFile = defaultConfigPath("last_location.json")
+		cfg.StateFile = defaultConfigPath("last_origin.json")
 	}
 	if cfg.LocationFile == "" {
 		if envFile := strings.TrimSpace(os.Getenv("ONEBUS_LOCATION_FILE")); envFile != "" {
@@ -71,70 +167,94 @@ func NewResolver(cfg Config) *Resolver {
 	return &Resolver{cfg: cfg}
 }
 
-// Current retorna a localização atual e salva em cache quando vem de uma fonte ativa.
+// Current retorna a localização atual usando time.Now().
 func (r *Resolver) Current() (Point, error) {
+	return r.CurrentAt(time.Now())
+}
+
+// CurrentAt retorna a localização atual avaliando a validade do GPS em relação a now.
+func (r *Resolver) CurrentAt(now time.Time) (Point, error) {
 	// 1. Flags CLI
 	if r.cfg.FlagLat != nil && r.cfg.FlagLon != nil {
 		p := Point{
 			Lat:       *r.cfg.FlagLat,
 			Lon:       *r.cfg.FlagLon,
 			Label:     strings.TrimSpace(r.cfg.FlagLabel),
-			Source:    "flag",
-			UpdatedAt: time.Now(),
+			Source:    SourceFlag,
+			UpdatedAt: now,
 		}
 		if err := validatePoint(p); err != nil {
 			return Point{}, err
 		}
-		_ = r.Save(p)
 		return p, nil
 	}
 
-	// 2. Variáveis de ambiente
+	// 2. Variáveis de ambiente (ONEBUS_LAT / ONEBUS_LON)
 	if latStr, lonStr := strings.TrimSpace(os.Getenv("ONEBUS_LAT")), strings.TrimSpace(os.Getenv("ONEBUS_LON")); latStr != "" && lonStr != "" {
 		lat, errLat := strconv.ParseFloat(latStr, 64)
 		lon, errLon := strconv.ParseFloat(lonStr, 64)
-		if errLat != nil || errLon != nil {
-			return Point{}, fmt.Errorf("coordenadas inválidas em ONEBUS_LAT/ONEBUS_LON: %q, %q", latStr, lonStr)
+		if errLat == nil && errLon == nil {
+			p := Point{
+				Lat:       lat,
+				Lon:       lon,
+				Label:     strings.TrimSpace(os.Getenv("ONEBUS_LABEL")),
+				Source:    SourceEnv,
+				UpdatedAt: now,
+			}
+			if err := validatePoint(p); err == nil {
+				return p, nil
+			}
 		}
-		p := Point{
-			Lat:       lat,
-			Lon:       lon,
-			Label:     strings.TrimSpace(os.Getenv("ONEBUS_LABEL")),
-			Source:    "env",
-			UpdatedAt: time.Now(),
-		}
-		if err := validatePoint(p); err != nil {
-			return Point{}, err
-		}
-		_ = r.Save(p)
-		return p, nil
 	}
 
-	// 3. Arquivo local de coordenadas (atualizado externamente por script/Termux/cron)
+	// 3. Arquivo JSON do Termux
 	if r.cfg.LocationFile != "" {
-		if p, err := readPointFile(r.cfg.LocationFile, "file"); err == nil {
-			_ = r.Save(p)
+		if p, err := readPointFile(r.cfg.LocationFile, SourceTermux); err == nil {
+			if p.FreshnessAt(now) == FreshnessOld && r.cfg.StateFile != "" {
+				if last, errLast := readPointFile(r.cfg.StateFile, SourceLastOrigin); errLast == nil {
+					if !last.UpdatedAt.IsZero() && last.UpdatedAt.After(p.UpdatedAt) {
+						return last, nil
+					}
+				}
+			}
 			return p, nil
 		}
 	}
 
-	// 4. Último local salvo
+	// 4. Último local manual salvo (last_origin.json)
 	if r.cfg.StateFile != "" {
-		if p, err := readPointFile(r.cfg.StateFile, "last_saved"); err == nil {
+		if p, err := readPointFile(r.cfg.StateFile, SourceLastOrigin); err == nil {
 			return p, nil
 		}
 	}
 
-	// 5. Fallback
-	p := DefaultPoint
-	p.UpdatedAt = time.Now()
-	return p, nil
+	// 5. Estado "Local não definido"
+	return UnsetPoint, nil
 }
 
-// Save persiste o ponto como último local conhecido.
+// ReadGPSFile relê diretamente o arquivo de localização do Termux.
+func (r *Resolver) ReadGPSFile() (Point, error) {
+	if r.cfg.LocationFile == "" {
+		return Point{}, errors.New("arquivo de localização não configurado")
+	}
+	return readPointFile(r.cfg.LocationFile, SourceTermux)
+}
+
+// Save persiste o ponto como último local manual conhecido (last_origin.json).
 func (r *Resolver) Save(p Point) error {
+	return r.SaveManual(p)
+}
+
+// SaveManual grava o local definido manualmente pelo usuário em last_origin.json.
+func (r *Resolver) SaveManual(p Point) error {
 	if r.cfg.StateFile == "" {
 		return nil
+	}
+	if !p.IsDefined() {
+		return nil
+	}
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = time.Now()
 	}
 	if err := os.MkdirAll(filepath.Dir(r.cfg.StateFile), 0o755); err != nil {
 		return err
@@ -146,7 +266,16 @@ func (r *Resolver) Save(p Point) error {
 	return os.WriteFile(r.cfg.StateFile, data, 0o600)
 }
 
-// readPointFile aceita JSON {"lat":...,"lon":...,"label":...} ou texto "lat,lon" / "lat,lon|label".
+// rawPoint aceita updated_at opcional ou inválido sem rejeitar as coordenadas.
+type rawPoint struct {
+	Lat       float64         `json:"lat"`
+	Lon       float64         `json:"lon"`
+	Label     string          `json:"label,omitempty"`
+	Source    string          `json:"source,omitempty"`
+	UpdatedAt json.RawMessage `json:"updated_at,omitempty"`
+}
+
+// readPointFile aceita JSON {"lat":...,"lon":...,"label":...,"updated_at":...} ou texto "lat,lon" / "lat,lon|label".
 func readPointFile(path, source string) (Point, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -159,8 +288,25 @@ func readPointFile(path, source string) (Point, error) {
 
 	var p Point
 	if strings.HasPrefix(trimmed, "{") {
-		if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
+		var rp rawPoint
+		if err := json.Unmarshal([]byte(trimmed), &rp); err != nil {
 			return Point{}, err
+		}
+		p.Lat = rp.Lat
+		p.Lon = rp.Lon
+		p.Label = rp.Label
+		if len(rp.UpdatedAt) > 0 {
+			var ts string
+			if err := json.Unmarshal(rp.UpdatedAt, &ts); err == nil {
+				ts = strings.TrimSpace(ts)
+				if ts != "" {
+					if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+						p.UpdatedAt = parsed
+					} else if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+						p.UpdatedAt = parsed
+					}
+				}
+			}
 		}
 	} else {
 		// Formato texto simples: "-19.9191,-43.9386" ou "-19.9191,-43.9386|Savassi"
@@ -195,13 +341,6 @@ func readPointFile(path, source string) (Point, error) {
 		return Point{}, err
 	}
 	p.Source = source
-	if p.UpdatedAt.IsZero() {
-		if info, err := os.Stat(path); err == nil {
-			p.UpdatedAt = info.ModTime()
-		} else {
-			p.UpdatedAt = time.Now()
-		}
-	}
 	return p, nil
 }
 

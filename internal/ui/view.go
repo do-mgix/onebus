@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/onebus/onebus/internal/location"
 	"github.com/onebus/onebus/internal/providers"
 )
 
@@ -14,9 +15,9 @@ func (m Model) View() string {
 	case ScreenMenu:
 		m.renderMenu(&b)
 	case ScreenOrder:
-		m.renderOrder(&b)
+		m.renderRouteScreen(&b, false)
 	case ScreenSchedule:
-		m.renderSchedule(&b)
+		m.renderRouteScreen(&b, true)
 	case ScreenFocused:
 		m.renderFocused(&b)
 	}
@@ -58,76 +59,68 @@ func (m Model) renderMenu(b *strings.Builder) {
 	}
 
 	b.WriteString("\n")
-	locLine := fmt.Sprintf("local: %s (%s)", m.current.DisplayLabel(), m.current.Source)
+	locLine := "local: " + m.current.DisplayWithFreshness(m.now)
+	if m.current.IsDefined() && m.current.Source != "" {
+		locLine += fmt.Sprintf(" (%s)", m.current.Source)
+	}
 	b.WriteString(styleMuted.Render(truncate(locLine, m.maxCols())) + "\n")
 	b.WriteString(styleMuted.Render(fmt.Sprintf("fonte: %s", m.provider.Name())) + "\n")
 	b.WriteString("\n")
 	b.WriteString(styleMuted.Render("1-2 / j,k / enter  |  q sair") + "\n")
 }
 
-func (m Model) renderOrder(b *strings.Builder) {
-	m.renderHeader(b, "Pedir ônibus")
+func (m Model) renderRouteScreen(b *strings.Builder, scheduled bool) {
+	title := "Pedir ônibus"
+	if scheduled {
+		title = "Agendar ônibus"
+	}
+	m.renderHeader(b, title)
 
+	origLabel := m.current.DisplayWithFreshness(m.now)
 	destLabel := "[Destino]"
 	if m.destPlace.Name != "" {
 		destLabel = m.destPlace.Name
-	} else if v := strings.TrimSpace(m.destInput.Value()); v != "" {
-		destLabel = v
+	} else if m.edit == editDest {
+		if v := strings.TrimSpace(m.destInput.Value()); v != "" {
+			destLabel = v
+		}
 	}
-	routeBanner := fmt.Sprintf("[%s] -> [%s]", m.current.DisplayLabel(), destLabel)
-	b.WriteString(styleAccent.Render(truncate(routeBanner, m.maxCols())) + "\n\n")
 
-	if m.orderStep == orderInputDest {
+	routeBanner := fmt.Sprintf("[%s] -> [%s]", origLabel, destLabel)
+	b.WriteString(styleAccent.Render(truncate(routeBanner, m.maxCols())) + "\n")
+	if scheduled {
+		b.WriteString(styleMuted.Render("saída: "+m.schedWhen.Format("02/01 15:04")) + "\n")
+	}
+	b.WriteString("\n")
+
+	switch m.edit {
+	case editLocal:
+		b.WriteString("Local (Enter vazio = recarregar GPS):\n")
+		b.WriteString(m.localInput.View() + "\n\n")
+		m.renderSuggestions(b)
+		b.WriteString("\n" + styleMuted.Render("enter aplicar  |  esc cancelar") + "\n")
+		return
+
+	case editDest:
 		b.WriteString("Destino:\n")
 		b.WriteString(m.destInput.View() + "\n\n")
 		m.renderSuggestions(b)
-		b.WriteString("\n" + styleMuted.Render("enter buscar  |  esc voltar") + "\n")
+		b.WriteString("\n" + styleMuted.Render("enter buscar  |  esc cancelar") + "\n")
+		return
+
+	case editWhen:
+		b.WriteString("Quando (ex.: 14:30, 21/12 14:30, amanha 07:30):\n")
+		b.WriteString(m.schedWhenIn.View() + "\n\n")
+		b.WriteString(styleMuted.Render("enter aplicar horário  |  esc cancelar") + "\n")
 		return
 	}
 
 	m.renderRouteList(b)
-	b.WriteString("\n" + styleMuted.Render("1-9 / j,k / enter  |  e destino  |  esc voltar  |  q sair") + "\n")
-}
-
-func (m Model) renderSchedule(b *strings.Builder) {
-	m.renderHeader(b, "Agendar ônibus")
-
-	origLabel := m.current.DisplayLabel()
-	if m.schedOriginText != "" {
-		origLabel = m.schedOriginText
+	footer := "L local | D destino | g GPS | 1-9/enter | esc | q"
+	if scheduled {
+		footer = "L local | D destino | h hora | g GPS | enter | esc"
 	}
-	destLabel := "[Destino]"
-	if m.destPlace.Name != "" {
-		destLabel = m.destPlace.Name
-	}
-	b.WriteString(styleAccent.Render(truncate(fmt.Sprintf("[%s] -> [%s]", origLabel, destLabel), m.maxCols())) + "\n")
-
-	switch m.schedStep {
-	case schedInputOrigin:
-		b.WriteString(styleMuted.Render("passo 1/3: origem") + "\n\n")
-		b.WriteString("Origem (vazio = local atual):\n")
-		b.WriteString(m.schedOriginIn.View() + "\n\n")
-		m.renderSuggestions(b)
-		b.WriteString("\n" + styleMuted.Render("enter avançar  |  esc voltar") + "\n")
-
-	case schedInputDest:
-		b.WriteString(styleMuted.Render("passo 2/3: destino") + "\n\n")
-		b.WriteString("Destino:\n")
-		b.WriteString(m.schedDestIn.View() + "\n\n")
-		m.renderSuggestions(b)
-		b.WriteString("\n" + styleMuted.Render("enter avançar  |  esc voltar") + "\n")
-
-	case schedInputWhen:
-		b.WriteString(styleMuted.Render("passo 3/3: data e hora") + "\n\n")
-		b.WriteString("Quando (ex.: 14:30, 21/12 14:30, amanha 07:30):\n")
-		b.WriteString(m.schedWhenIn.View() + "\n\n")
-		b.WriteString(styleMuted.Render("enter buscar horários  |  esc voltar") + "\n")
-
-	case schedSelectRoute:
-		b.WriteString(styleMuted.Render("saída: "+m.schedWhen.Format("02/01 15:04")) + "\n\n")
-		m.renderRouteList(b)
-		b.WriteString("\n" + styleMuted.Render("1-9 / j,k / enter  |  e horário  |  esc voltar  |  q sair") + "\n")
-	}
+	b.WriteString("\n" + styleMuted.Render(truncate(footer, m.maxCols())) + "\n")
 }
 
 func (m Model) renderFocused(b *strings.Builder) {
@@ -167,6 +160,7 @@ func (m Model) renderFocused(b *strings.Builder) {
 		stateLabel = "Acompanhando"
 	}
 	b.WriteString(fmt.Sprintf("Status:   %s\n", styleStatus.Render(stateLabel)))
+	b.WriteString(fmt.Sprintf("Origem:   %s\n", truncate(m.originDisplayForFocus(), m.maxCols()-10)))
 	b.WriteString(fmt.Sprintf("Linha(s): %s\n", styleSelected.Render(opt.LineChain())))
 	b.WriteString(fmt.Sprintf("Tarifa:   %s  |  Duração ~%s\n",
 		providers.FormatBRL(opt.TotalFareCents),
@@ -201,6 +195,18 @@ func (m Model) renderFocused(b *strings.Builder) {
 	b.WriteString("\n" + styleMuted.Render("r atualizar  |  b/esc voltar  |  m menu  |  q sair") + "\n")
 }
 
+func (m Model) originDisplayForFocus() string {
+	label := m.current.DisplayWithFreshness(m.now)
+	switch m.current.Source {
+	case location.SourceManual:
+		return label + " (manual)"
+	case location.SourceLastOrigin:
+		return label + " (salvo)"
+	default:
+		return label
+	}
+}
+
 func (m Model) renderSuggestions(b *strings.Builder) {
 	if len(m.suggestions) == 0 {
 		return
@@ -214,7 +220,13 @@ func (m Model) renderSuggestions(b *strings.Builder) {
 
 func (m Model) renderRouteList(b *strings.Builder) {
 	if len(m.routes) == 0 {
-		b.WriteString(styleMuted.Render("Nenhuma rota encontrada para esse trajeto.") + "\n")
+		if !m.current.IsDefined() {
+			b.WriteString(styleMuted.Render("Pressione L para definir o local atual.") + "\n")
+		} else if m.destPlace.Name == "" {
+			b.WriteString(styleMuted.Render("Pressione D para informar o destino.") + "\n")
+		} else {
+			b.WriteString(styleMuted.Render("Nenhuma rota encontrada para esse trajeto.") + "\n")
+		}
 		return
 	}
 
