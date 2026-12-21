@@ -1,11 +1,13 @@
 package location
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -30,7 +32,13 @@ const (
 	RecentThreshold = 15 * time.Minute
 	// OldThreshold define a partir de quando o GPS é considerado muito antigo.
 	OldThreshold = 24 * time.Hour
+
+	// RemoteGPSTimeout é o timeout curto para fetch remoto via ONEBUS_LOCATION_CMD.
+	RemoteGPSTimeout = 4 * time.Second
 )
+
+// ErrNoLocationCmd indica que ONEBUS_LOCATION_CMD não está configurada.
+var ErrNoLocationCmd = errors.New("ONEBUS_LOCATION_CMD não configurada")
 
 // Freshness representa o estado de validade do timestamp updated_at.
 type Freshness int
@@ -139,6 +147,7 @@ type Config struct {
 	FlagLon      *float64
 	FlagLabel    string
 	LocationFile string
+	LocationCmd  string
 	StateFile    string
 }
 
@@ -164,7 +173,15 @@ func NewResolver(cfg Config) *Resolver {
 			cfg.LocationFile = defaultConfigPath("location.json")
 		}
 	}
+	if cfg.LocationCmd == "" {
+		cfg.LocationCmd = strings.TrimSpace(os.Getenv("ONEBUS_LOCATION_CMD"))
+	}
 	return &Resolver{cfg: cfg}
+}
+
+// HasLocationCmd informa se há um comando configurado em ONEBUS_LOCATION_CMD.
+func (r *Resolver) HasLocationCmd() bool {
+	return strings.TrimSpace(r.cfg.LocationCmd) != ""
 }
 
 // Current retorna a localização atual usando time.Now().
@@ -238,6 +255,112 @@ func (r *Resolver) ReadGPSFile() (Point, error) {
 		return Point{}, errors.New("arquivo de localização não configurado")
 	}
 	return readPointFile(r.cfg.LocationFile, SourceTermux)
+}
+
+// FetchRemoteGPS executa ONEBUS_LOCATION_CMD com timeout curto, faz o parse de
+// latitude/longitude no JSON retornado, atualiza location.json e retorna o ponto.
+func (r *Resolver) FetchRemoteGPS(ctx context.Context) (Point, error) {
+	cmdStr := strings.TrimSpace(r.cfg.LocationCmd)
+	if cmdStr == "" {
+		return Point{}, ErrNoLocationCmd
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, RemoteGPSTimeout)
+		defer cancel()
+	}
+
+	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
+	out, err := cmd.Output()
+	if err != nil {
+		return Point{}, fmt.Errorf("falha ao executar comando de GPS: %w", err)
+	}
+
+	p, err := parseTermuxLocationJSON(out, time.Now())
+	if err != nil {
+		return Point{}, err
+	}
+
+	if err := r.SaveGPS(p); err != nil {
+		return Point{}, err
+	}
+	return p, nil
+}
+
+// SaveGPS persiste o ponto obtido do GPS no arquivo location.json.
+func (r *Resolver) SaveGPS(p Point) error {
+	if r.cfg.LocationFile == "" {
+		return errors.New("arquivo de localização não configurado")
+	}
+	if strings.TrimSpace(p.Label) == "" {
+		p.Label = "GPS Termux"
+	}
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = time.Now()
+	}
+	p.Source = SourceTermux
+
+	if err := os.MkdirAll(filepath.Dir(r.cfg.LocationFile), 0o755); err != nil {
+		return err
+	}
+	payload := struct {
+		Lat       float64 `json:"lat"`
+		Lon       float64 `json:"lon"`
+		Label     string  `json:"label"`
+		UpdatedAt string  `json:"updated_at"`
+	}{
+		Lat:       p.Lat,
+		Lon:       p.Lon,
+		Label:     p.Label,
+		UpdatedAt: p.UpdatedAt.Format(time.RFC3339),
+	}
+	data, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(r.cfg.LocationFile, data, 0o600)
+}
+
+// ClearManual remove o override manual salvo em last_origin.json, se existir.
+func (r *Resolver) ClearManual() error {
+	if r.cfg.StateFile == "" {
+		return nil
+	}
+	if err := os.Remove(r.cfg.StateFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func parseTermuxLocationJSON(raw []byte, now time.Time) (Point, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return Point{}, errors.New("resposta JSON de GPS vazia")
+	}
+	var payload struct {
+		Latitude  *float64 `json:"latitude"`
+		Longitude *float64 `json:"longitude"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return Point{}, fmt.Errorf("JSON de GPS inválido: %w", err)
+	}
+	if payload.Latitude == nil || payload.Longitude == nil {
+		return Point{}, errors.New("JSON de GPS sem latitude/longitude")
+	}
+	p := Point{
+		Lat:       *payload.Latitude,
+		Lon:       *payload.Longitude,
+		Label:     "GPS Termux",
+		Source:    SourceTermux,
+		UpdatedAt: now,
+	}
+	if err := validatePoint(p); err != nil {
+		return Point{}, err
+	}
+	return p, nil
 }
 
 // Save persiste o ponto como último local manual conhecido (last_origin.json).

@@ -40,6 +40,13 @@ type liveStatusMsg struct {
 	err    error
 }
 
+type gpsRefreshMsg struct {
+	point     location.Point
+	fromCache bool
+	scheduled bool
+	err       error
+}
+
 // Model concentra o estado da TUI Bubble Tea.
 type Model struct {
 	provider providers.TransitProvider
@@ -49,8 +56,9 @@ type Model struct {
 	screen Screen
 	width  int
 	height int
-	now    time.Time
-	errMsg string
+	now       time.Time
+	errMsg    string
+	statusMsg string
 
 	// Tela 1: Menu Principal
 	menuCursor int
@@ -182,12 +190,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 		return m, nil
 
+	case gpsRefreshMsg:
+		m.now = time.Now()
+		if msg.err != nil {
+			m.statusMsg = ""
+			m.errMsg = "Falha ao ler GPS"
+			return m, nil
+		}
+		m.applyGPSPoint(msg.point, msg.scheduled)
+		m.errMsg = ""
+		if msg.fromCache {
+			m.statusMsg = "GPS recarregado (cache)"
+		} else {
+			m.statusMsg = "GPS atualizado"
+		}
+		return m, nil
+
 	case tea.KeyMsg:
 		// Saída imediata com Ctrl+C em qualquer tela.
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
 		m.errMsg = ""
+		m.statusMsg = ""
 		switch m.screen {
 		case ScreenMenu:
 			return m.updateMenu(msg)
@@ -322,8 +347,7 @@ func (m Model) updateRouteScreen(msg tea.KeyMsg, scheduled bool) (tea.Model, tea
 			return m.startEditWhen()
 		}
 	case "g", "G", "r":
-		m.reloadGPSFromDisk(scheduled)
-		return m, nil
+		return m.triggerGPSRefresh(scheduled)
 	case "j", "down":
 		if len(m.routes) > 0 {
 			m.routeCursor = (m.routeCursor + 1) % len(m.routes)
@@ -470,15 +494,64 @@ func (m Model) handleEditWhen(msg tea.KeyMsg, scheduled bool) (tea.Model, tea.Cm
 	return m, cmd
 }
 
-func (m *Model) reloadGPSFromDisk(scheduled bool) {
+func (m Model) triggerGPSRefresh(scheduled bool) (tea.Model, tea.Cmd) {
 	if m.locRes == nil {
-		m.errMsg = "Arquivo GPS não configurado."
+		m.statusMsg = ""
+		m.errMsg = "Falha ao ler GPS"
+		return m, nil
+	}
+	if !m.locRes.HasLocationCmd() {
+		m.reloadGPSFromDisk(scheduled)
+		return m, nil
+	}
+	m.errMsg = ""
+	m.statusMsg = "Atualizando GPS..."
+	res := m.locRes
+	return m, func() tea.Msg {
+		pt, err := res.FetchRemoteGPS(context.Background())
+		if err == nil {
+			return gpsRefreshMsg{
+				point:     pt,
+				fromCache: false,
+				scheduled: scheduled,
+			}
+		}
+		cached, cacheErr := res.ReadGPSFile()
+		if cacheErr != nil {
+			return gpsRefreshMsg{
+				scheduled: scheduled,
+				err:       err,
+			}
+		}
+		return gpsRefreshMsg{
+			point:     cached,
+			fromCache: true,
+			scheduled: scheduled,
+		}
+	}
+}
+
+func (m *Model) reloadGPSFromDisk(scheduled bool) {
+	m.now = time.Now()
+	if m.locRes == nil {
+		m.statusMsg = ""
+		m.errMsg = "Falha ao ler GPS"
 		return
 	}
 	pt, err := m.locRes.ReadGPSFile()
 	if err != nil {
-		m.errMsg = "GPS não encontrado em location.json."
+		m.statusMsg = ""
+		m.errMsg = "Falha ao ler GPS"
 		return
+	}
+	m.applyGPSPoint(pt, scheduled)
+	m.errMsg = ""
+	m.statusMsg = "GPS recarregado (cache)"
+}
+
+func (m *Model) applyGPSPoint(pt location.Point, scheduled bool) {
+	if m.locRes != nil {
+		_ = m.locRes.ClearManual()
 	}
 	m.current = pt
 	m.originPlace = pointToPlace(pt)

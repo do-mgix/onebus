@@ -1,6 +1,7 @@
 package location
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -192,5 +193,88 @@ func TestReadPlainTextPoint(t *testing.T) {
 	}
 	if pt.Label != "Praça Sete" {
 		t.Fatalf("expected label Praça Sete, got %q", pt.Label)
+	}
+}
+
+func TestFetchRemoteGPS(t *testing.T) {
+	dir := t.TempDir()
+	locFile := filepath.Join(dir, "location.json")
+	stateFile := filepath.Join(dir, "last_origin.json")
+
+	r := NewResolver(Config{
+		LocationFile: locFile,
+		StateFile:    stateFile,
+		LocationCmd:  `printf '{"latitude":-19.9389,"longitude":-43.9371,"accuracy":15}\n'`,
+	})
+	if !r.HasLocationCmd() {
+		t.Fatal("expected HasLocationCmd to be true")
+	}
+
+	pt, err := r.FetchRemoteGPS(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if pt.Source != SourceTermux || pt.Label != "GPS Termux" {
+		t.Fatalf("unexpected point: %+v", pt)
+	}
+	if pt.Lat != -19.9389 || pt.Lon != -43.9371 {
+		t.Fatalf("unexpected coords: %+v", pt)
+	}
+	if pt.UpdatedAt.IsZero() {
+		t.Fatal("expected UpdatedAt to be set")
+	}
+
+	// Confere persistência em location.json
+	saved, err := r.ReadGPSFile()
+	if err != nil {
+		t.Fatalf("expected saved location.json: %v", err)
+	}
+	if saved.Label != "GPS Termux" || saved.Lat != -19.9389 || saved.Lon != -43.9371 {
+		t.Fatalf("unexpected saved point: %+v", saved)
+	}
+
+	// ClearManual remove last_origin.json
+	if err := r.SaveManual(pt); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ClearManual(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+		t.Fatalf("expected last_origin.json removed, got err=%v", err)
+	}
+}
+
+func TestFetchRemoteGPSErrors(t *testing.T) {
+	dir := t.TempDir()
+	locFile := filepath.Join(dir, "location.json")
+
+	// JSON sem latitude/longitude
+	rMissing := NewResolver(Config{
+		LocationFile: locFile,
+		LocationCmd:  `printf '{"accuracy":10}\n'`,
+	})
+	if _, err := rMissing.FetchRemoteGPS(context.Background()); err == nil {
+		t.Fatal("expected error for JSON without latitude/longitude")
+	}
+
+	// Comando com exit code != 0
+	rFail := NewResolver(Config{
+		LocationFile: locFile,
+		LocationCmd:  `exit 1`,
+	})
+	if _, err := rFail.FetchRemoteGPS(context.Background()); err == nil {
+		t.Fatal("expected error for failing command")
+	}
+
+	// Timeout curto via context
+	rSlow := NewResolver(Config{
+		LocationFile: locFile,
+		LocationCmd:  `sleep 2 && printf '{"latitude":-19.9,"longitude":-43.9}'`,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := rSlow.FetchRemoteGPS(ctx); err == nil {
+		t.Fatal("expected timeout error for slow command")
 	}
 }

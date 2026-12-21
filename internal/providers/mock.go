@@ -16,27 +16,41 @@ import (
 // para validar navegação, fuzzy match, agendamento e countdown antes dos feeds reais.
 type MockProvider struct {
 	places []Place
+	osm    *OSMClient
 }
 
-// NewMockProvider inicializa o catálogo local de locais e rotas da RMBH.
+// NewMockProvider inicializa o catálogo local de locais e rotas da RMBH (modo offline/testes).
 func NewMockProvider() *MockProvider {
 	return &MockProvider{
-		places: []Place{
-			{ID: "bh-praca7", Name: "Praça Sete", Address: "Av. Afonso Pena, Centro", City: "Belo Horizonte", Reference: "Obelisco / Pirulito", Lat: -19.9191, Lon: -43.9386},
-			{ID: "bh-savassi", Name: "Savassi", Address: "Praça Diogo de Vasconcelos", City: "Belo Horizonte", Reference: "Em frente à drogaria", Lat: -19.9389, Lon: -43.9371},
-			{ID: "bh-rodoviaria", Name: "Rodoviária de BH", Address: "Praça Rio Branco, Centro", City: "Belo Horizonte", Reference: "Plataforma urbana", Lat: -19.9163, Lon: -43.9429},
-			{ID: "bh-pampulha", Name: "Pampulha / Mineirão", Address: "Av. Antônio Abrahão Caram, 1001", City: "Belo Horizonte", Reference: "Esplanada Sul", Lat: -19.8659, Lon: -43.9711},
-			{ID: "bh-ufmg", Name: "UFMG (Campus Pampulha)", Address: "Av. Antônio Carlos, 6627", City: "Belo Horizonte", Reference: "Portaria Antônio Carlos", Lat: -19.8700, Lon: -43.9675},
-			{ID: "bh-bhshopping", Name: "BH Shopping", Address: "BR-356, 3049 - Belvedere", City: "Belo Horizonte", Reference: "Ponto coberto na marginal", Lat: -19.9746, Lon: -43.9447},
-			{ID: "bh-joaoxxiii", Name: "Hospital João XXIII", Address: "Av. Alfredo Balena, 400", City: "Belo Horizonte", Reference: "Estação de transferência", Lat: -19.9277, Lon: -43.9301},
-			{ID: "bh-barreiro", Name: "Estação Barreiro", Address: "Av. Afonso Vaz de Melo", City: "Belo Horizonte", Reference: "Terminal integrado", Lat: -19.9762, Lon: -44.0177},
-			{ID: "bh-vendanova", Name: "Estação Venda Nova", Address: "Av. Padre Pedro Pinto, 2277", City: "Belo Horizonte", Reference: "Plataforma MOVE", Lat: -19.8147, Lon: -43.9570},
-			{ID: "ct-eldorado", Name: "Estação Eldorado", Address: "Av. João César de Oliveira, 315", City: "Contagem", Reference: "Terminal Eldorado / Metrô", Lat: -19.9443, Lon: -44.0398},
-			{ID: "ct-shopping", Name: "Shopping Contagem", Address: "Av. Severino Ballesteros, 850", City: "Contagem", Reference: "Acesso principal Cabral", Lat: -19.8749, Lon: -44.0226},
-			{ID: "ct-industrial", Name: "Cidade Industrial", Address: "Av. Cardeal Eugênio Pacelli", City: "Contagem", Reference: "Próximo à Praça da Cemig", Lat: -19.9547, Lon: -44.0211},
-			{ID: "ct-bigshopping", Name: "Big Shopping Contagem", Address: "Av. João César de Oliveira, 1275", City: "Contagem", Reference: "Ponto na avenida central", Lat: -19.9369, Lon: -44.0419},
-			{ID: "rm-confins", Name: "Aeroporto de Confins", Address: "Rod. LMG-800, km 7,9", City: "Confins", Reference: "Desembarque / Conexão", Lat: -19.6337, Lon: -43.9686},
-		},
+		places: defaultMockPlaces(),
+	}
+}
+
+// NewMockProviderWithOSM inicializa o MockProvider com geocodificação e busca
+// do ponto de ônibus mais próximo via OpenStreetMap Nominatim (com fallback offline).
+func NewMockProviderWithOSM(nominatimURL string) *MockProvider {
+	return &MockProvider{
+		places: defaultMockPlaces(),
+		osm:    NewOSMClient(nominatimURL),
+	}
+}
+
+func defaultMockPlaces() []Place {
+	return []Place{
+		{ID: "bh-praca7", Name: "Praça Sete", Address: "Av. Afonso Pena, Centro", City: "Belo Horizonte", Reference: "Obelisco / Pirulito", Lat: -19.9191, Lon: -43.9386},
+		{ID: "bh-savassi", Name: "Savassi", Address: "Praça Diogo de Vasconcelos", City: "Belo Horizonte", Reference: "Em frente à drogaria", Lat: -19.9389, Lon: -43.9371},
+		{ID: "bh-rodoviaria", Name: "Rodoviária de BH", Address: "Praça Rio Branco, Centro", City: "Belo Horizonte", Reference: "Plataforma urbana", Lat: -19.9163, Lon: -43.9429},
+		{ID: "bh-pampulha", Name: "Pampulha / Mineirão", Address: "Av. Antônio Abrahão Caram, 1001", City: "Belo Horizonte", Reference: "Esplanada Sul", Lat: -19.8659, Lon: -43.9711},
+		{ID: "bh-ufmg", Name: "UFMG (Campus Pampulha)", Address: "Av. Antônio Carlos, 6627", City: "Belo Horizonte", Reference: "Portaria Antônio Carlos", Lat: -19.8700, Lon: -43.9675},
+		{ID: "bh-bhshopping", Name: "BH Shopping", Address: "BR-356, 3049 - Belvedere", City: "Belo Horizonte", Reference: "Ponto coberto na marginal", Lat: -19.9746, Lon: -43.9447},
+		{ID: "bh-joaoxxiii", Name: "Hospital João XXIII", Address: "Av. Alfredo Balena, 400", City: "Belo Horizonte", Reference: "Estação de transferência", Lat: -19.9277, Lon: -43.9301},
+		{ID: "bh-barreiro", Name: "Estação Barreiro", Address: "Av. Afonso Vaz de Melo", City: "Belo Horizonte", Reference: "Terminal integrado", Lat: -19.9762, Lon: -44.0177},
+		{ID: "bh-vendanova", Name: "Estação Venda Nova", Address: "Av. Padre Pedro Pinto, 2277", City: "Belo Horizonte", Reference: "Plataforma MOVE", Lat: -19.8147, Lon: -43.9570},
+		{ID: "ct-eldorado", Name: "Estação Eldorado", Address: "Av. João César de Oliveira, 315", City: "Contagem", Reference: "Terminal Eldorado / Metrô", Lat: -19.9443, Lon: -44.0398},
+		{ID: "ct-shopping", Name: "Shopping Contagem", Address: "Av. Severino Ballesteros, 850", City: "Contagem", Reference: "Acesso principal Cabral", Lat: -19.8749, Lon: -44.0226},
+		{ID: "ct-industrial", Name: "Cidade Industrial", Address: "Av. Cardeal Eugênio Pacelli", City: "Contagem", Reference: "Próximo à Praça da Cemig", Lat: -19.9547, Lon: -44.0211},
+		{ID: "ct-bigshopping", Name: "Big Shopping Contagem", Address: "Av. João César de Oliveira, 1275", City: "Contagem", Reference: "Ponto na avenida central", Lat: -19.9369, Lon: -44.0419},
+		{ID: "rm-confins", Name: "Aeroporto de Confins", Address: "Rod. LMG-800, km 7,9", City: "Confins", Reference: "Desembarque / Conexão", Lat: -19.6337, Lon: -43.9686},
 	}
 }
 
@@ -44,28 +58,78 @@ func (m *MockProvider) Name() string {
 	return "mock-rmbh"
 }
 
-func (m *MockProvider) ResolvePlace(_ context.Context, query string, near location.Point) (Place, error) {
+func (m *MockProvider) ResolvePlace(ctx context.Context, query string, near location.Point) (Place, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return m.nearestPlace(near), nil
 	}
-	matches, err := m.SuggestPlaces(context.Background(), q, near, 1)
+
+	// Para endereços de rua explícitos (ex.: "rua jose martins borges 351"),
+	// prioriza geocodificação real via OpenStreetMap quando habilitada.
+	if m.osm != nil && looksLikeStreetAddress(q) {
+		if geo, err := m.osm.Geocode(ctx, q, near); err == nil {
+			return geo, nil
+		}
+	}
+
+	if match, ok := m.matchCatalogStrong(q); ok {
+		return match, nil
+	}
+
+	if m.osm != nil {
+		if geo, err := m.osm.Geocode(ctx, q, near); err == nil {
+			return geo, nil
+		}
+	}
+
+	matches, err := m.SuggestPlaces(ctx, q, near, 1)
 	if err != nil {
 		return Place{}, err
 	}
-	if len(matches) > 0 {
+	if len(matches) > 0 && !looksLikeStreetAddress(q) {
 		return matches[0], nil
 	}
-	// Se não encontrou no catálogo, cria um lugar aproximado preservando o texto digitado.
+
+	// Fallback offline preservando o texto digitado.
 	return Place{
 		ID:        "custom-" + normalize(q),
 		Name:      q,
-		Address:   "Endereço aproximado (RMBH)",
+		Address:   q,
 		City:      "Belo Horizonte / Contagem",
 		Reference: "Ponto mais próximo estimado",
-		Lat:       near.Lat + 0.015,
-		Lon:       near.Lon - 0.012,
+		Lat:       near.Lat,
+		Lon:       near.Lon,
 	}, nil
+}
+
+func looksLikeStreetAddress(raw string) bool {
+	n := normalize(raw)
+	for _, r := range n {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+	}
+	prefixes := []string{"rua ", "r. ", "r ", "av ", "av. ", "avenida ", "alameda ", "travessa ", "rodovia ", "rod. ", "estrada "}
+	for _, p := range prefixes {
+		if strings.HasPrefix(n, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *MockProvider) matchCatalogStrong(query string) (Place, bool) {
+	nq := normalize(query)
+	if nq == "" {
+		return Place{}, false
+	}
+	for _, p := range m.places {
+		nameNorm := normalize(p.Name)
+		if nameNorm == nq || strings.HasPrefix(nameNorm, nq) || strings.Contains(nameNorm, nq) {
+			return p, true
+		}
+	}
+	return Place{}, false
 }
 
 func (m *MockProvider) SuggestPlaces(_ context.Context, query string, _ location.Point, limit int) ([]Place, error) {
@@ -128,31 +192,27 @@ func (m *MockProvider) SuggestPlaces(_ context.Context, query string, _ location
 	return out, nil
 }
 
-func (m *MockProvider) FindRoutes(_ context.Context, q RouteQuery) ([]RouteOption, error) {
+func (m *MockProvider) FindRoutes(ctx context.Context, q RouteQuery) ([]RouteOption, error) {
 	baseTime := q.DepartureAt
 	if baseTime.IsZero() {
 		baseTime = time.Now()
 	}
 
-	dist := location.DistanceKm(q.Origin.Point(), q.Destination.Point())
+	origin := q.Origin
+	// Quando a origem veio de last_origin.json (apenas rótulo manual sem endereço),
+	// tenta geocodificar novamente para obter as coordenadas reais antes de buscar o ponto.
+	if m.osm != nil && origin.ID == "manual" && origin.Address == "" && strings.TrimSpace(origin.Name) != "" {
+		if resolved, err := m.ResolvePlace(ctx, origin.Name, origin.Point()); err == nil {
+			origin = resolved
+		}
+	}
+
+	dist := location.DistanceKm(origin.Point(), q.Destination.Point())
 	if dist < 1.2 {
 		dist = 3.5
 	}
 
-	originStop := Stop{
-		ID:        "st-orig-" + q.Origin.ID,
-		Name:      "Ponto " + q.Origin.Name,
-		Address:   q.Origin.Address,
-		Reference: q.Origin.Reference,
-		Lat:       q.Origin.Lat,
-		Lon:       q.Origin.Lon,
-	}
-	if originStop.Address == "" {
-		originStop.Address = "Av. principal próxima ao local atual"
-	}
-	if originStop.Reference == "" {
-		originStop.Reference = "Abrigo com placa azul"
-	}
+	originStop := m.resolveOriginStop(ctx, origin)
 
 	midStop := Stop{
 		ID:        "st-mid-transfer",
@@ -223,14 +283,14 @@ func (m *MockProvider) FindRoutes(_ context.Context, q RouteQuery) ([]RouteOptio
 		},
 	}
 
-	if q.Destination.ID == "rm-confins" || q.Origin.ID == "rm-confins" {
+	if q.Destination.ID == "rm-confins" || origin.ID == "rm-confins" {
 		templates[0].lines = []string{"5250"}
 		templates[0].lineNames = []string{"Conexão Aeroporto Convencional"}
 		templates[0].agencies = []string{"DER-MG/ÓTIMO"}
 		templates[0].fareCents = 2489
 		templates[0].isTransfer = false
 		templates[0].note = "Linha aeroporto"
-	} else if strings.Contains(q.Destination.City, "Contagem") || strings.Contains(q.Origin.City, "Contagem") {
+	} else if strings.Contains(q.Destination.City, "Contagem") || strings.Contains(origin.City, "Contagem") {
 		templates[0].lines = []string{"4110", "2420"}
 		templates[0].fareCents = 1125
 		templates[1].lines = []string{"6350"}
@@ -278,7 +338,7 @@ func (m *MockProvider) FindRoutes(_ context.Context, q RouteQuery) ([]RouteOptio
 		options = append(options, RouteOption{
 			ID:             fmt.Sprintf("mock-%d-%s", i, strings.Join(tpl.lines, "-")),
 			Legs:           legs,
-			Origin:         q.Origin,
+			Origin:         origin,
 			Destination:    q.Destination,
 			DepartAt:       departAt,
 			Duration:       time.Duration(baseDuration+tpl.extraMin) * time.Minute,
@@ -291,6 +351,48 @@ func (m *MockProvider) FindRoutes(_ context.Context, q RouteQuery) ([]RouteOptio
 	}
 
 	return options, nil
+}
+
+func (m *MockProvider) resolveOriginStop(ctx context.Context, origin Place) Stop {
+	// 1. Busca o ponto de ônibus real mais próximo via OpenStreetMap/Nominatim.
+	if m.osm != nil {
+		if stop, err := m.osm.FindNearestBusStop(ctx, origin.Point()); err == nil && stop.Address != "" {
+			return stop
+		}
+	}
+
+	// 2. Fallback offline: se a origem já possui um endereço real do catálogo, usa-o.
+	if origin.Address != "" && origin.Address != "Endereço aproximado (RMBH)" {
+		ref := origin.Reference
+		if ref == "" {
+			ref = "Ponto mais próximo do local de partida"
+		}
+		return Stop{
+			ID:        "st-orig-" + origin.ID,
+			Name:      "Ponto " + origin.Name,
+			Address:   origin.Address,
+			Reference: ref,
+			Lat:       origin.Lat,
+			Lon:       origin.Lon,
+		}
+	}
+
+	// 3. Fallback offline para coordenadas GPS/origem sem endereço:
+	// usa o ponto cadastrado mais próximo por distância geodésica.
+	nearest := m.nearestPlace(origin.Point())
+	dist := location.DistanceKm(origin.Point(), nearest.Point())
+	ref := fmt.Sprintf("%s do ponto de partida", formatDistanceLabel(dist))
+	if nearest.Reference != "" {
+		ref = fmt.Sprintf("%s (%s)", ref, nearest.Reference)
+	}
+	return Stop{
+		ID:        "st-near-" + nearest.ID,
+		Name:      "Ponto " + nearest.Name,
+		Address:   nearest.Address,
+		Reference: ref,
+		Lat:       nearest.Lat,
+		Lon:       nearest.Lon,
+	}
 }
 
 func (m *MockProvider) GetLiveStatus(_ context.Context, option RouteOption) (LiveStatus, error) {

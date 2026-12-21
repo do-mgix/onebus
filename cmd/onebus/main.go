@@ -81,7 +81,7 @@ func main() {
 func selectProvider(name string) (providers.TransitProvider, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "mock":
-		return providers.NewMockProvider(), nil
+		return providers.NewMockProviderWithOSM(os.Getenv("ONEBUS_NOMINATIM_URL")), nil
 	case "pbh", "sumob":
 		return providers.NewPBHProvider(os.Getenv("ONEBUS_PBH_GTFS"), os.Getenv("ONEBUS_PBH_GTFSRT_URL")), nil
 	case "transcon", "contagem":

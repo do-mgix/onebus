@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/onebus/onebus/internal/location"
 	"github.com/onebus/onebus/internal/providers"
@@ -25,6 +26,10 @@ func (m Model) View() string {
 	if m.errMsg != "" {
 		b.WriteString("\n")
 		b.WriteString(styleErr.Render("! " + m.errMsg))
+		b.WriteString("\n")
+	} else if m.statusMsg != "" {
+		b.WriteString("\n")
+		b.WriteString(styleStatus.Render(m.statusMsg))
 		b.WriteString("\n")
 	}
 
@@ -143,11 +148,16 @@ func (m Model) renderFocused(b *strings.Builder) {
 		b.WriteString("\n")
 	}
 
-	remaining := status.NextDepartureAt.Sub(m.now)
-	if opt.Scheduled && remaining > 0 {
+	eta := status.NextDepartureAt
+	if eta.IsZero() {
+		eta = opt.DepartAt
+	}
+	remaining := eta.Sub(m.now)
+	etaLabel := formatEstimatedTime(eta, m.now, opt.Scheduled)
+	if etaLabel != "" {
 		b.WriteString(fmt.Sprintf("Saída em: %s (%s)\n",
 			styleAccent.Render(providers.FormatCountdown(remaining)),
-			opt.DepartAt.Format("02/01 15:04"),
+			etaLabel,
 		))
 	} else {
 		b.WriteString(fmt.Sprintf("Saída em: %s\n",
@@ -169,8 +179,26 @@ func (m Model) renderFocused(b *strings.Builder) {
 
 	b.WriteString("\n" + styleMuted.Render("Onde esperar:") + "\n")
 	b.WriteString("  " + truncate(stop.Name, m.maxCols()-2) + "\n")
-	if stop.Address != "" {
-		b.WriteString("  " + styleMuted.Render(truncate(stop.Address, m.maxCols()-2)) + "\n")
+	addr := stop.Address
+	if addr == "" {
+		addr = m.originPlace.Address
+	}
+	if addr != "" {
+		for _, line := range wrapWithPrefix("  End.: ", addr, m.maxCols()) {
+			b.WriteString(line + "\n")
+		}
+	}
+	if etaLabel != "" {
+		if remaining > 0 {
+			b.WriteString(fmt.Sprintf("  Chegada est.: %s (em %s)\n",
+				styleAccent.Render(etaLabel),
+				providers.FormatCountdown(remaining),
+			))
+		} else {
+			b.WriteString(fmt.Sprintf("  Chegada est.: %s (embarque agora)\n",
+				styleAccent.Render(etaLabel),
+			))
+		}
 	}
 	if stop.Reference != "" {
 		b.WriteString("  " + styleMuted.Render("ref: "+truncate(stop.Reference, m.maxCols()-7)) + "\n")
@@ -193,6 +221,16 @@ func (m Model) renderFocused(b *strings.Builder) {
 	}
 
 	b.WriteString("\n" + styleMuted.Render("r atualizar  |  b/esc voltar  |  m menu  |  q sair") + "\n")
+}
+
+func formatEstimatedTime(eta, now time.Time, scheduled bool) string {
+	if eta.IsZero() {
+		return ""
+	}
+	if scheduled || eta.Year() != now.Year() || eta.YearDay() != now.YearDay() {
+		return eta.Format("02/01 15:04")
+	}
+	return eta.Format("15:04")
 }
 
 func (m Model) originDisplayForFocus() string {
