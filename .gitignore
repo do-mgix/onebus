@@ -1,0 +1,13 @@
+# Compiled binary
+/onebus
+*.exe
+*.out
+*.test
+
+# Coverage
+*.coverprofile
+coverage.txt
+
+# Environment / local state
+.env
+.env.*
